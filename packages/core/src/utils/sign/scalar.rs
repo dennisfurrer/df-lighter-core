@@ -2,6 +2,8 @@
 //! little-endian 64-bit limbs. Multiplication is Montgomery's, as in Pornin's ecgfp5 and
 //! elliottech/poseidon_crypto `curve/ecgfp5/scalar_field.go`.
 
+use zeroize::Zeroize;
+
 use crate::utils::sign::fp5::Fp5;
 
 /// The group order n.
@@ -136,19 +138,21 @@ impl Scalar {
     }
 
     /// Go's `crypto/rand.Int(reader, n)` for one 40-byte draw: big-endian, the top bit
-    /// cleared, kept only when below n. `None` asks for another draw.
+    /// cleared, kept only when below n. `None` asks for another draw. Nonces are drawn this way,
+    /// so the copies of the draw made here are wiped.
     #[must_use]
     pub fn from_rand_draw(draw: &[u8; 40]) -> Option<Scalar> {
-        let mut be = *draw;
+        let mut be = zeroize::Zeroizing::new(*draw);
         be[0] &= 0x7F;
-        let mut limbs = [0u64; 5];
+        let mut limbs = zeroize::Zeroizing::new([0u64; 5]);
+        let mut b = zeroize::Zeroizing::new([0u8; 8]);
         for (i, limb) in limbs.iter_mut().enumerate() {
-            let mut b = [0u8; 8];
             b.copy_from_slice(&be[32 - 8 * i..40 - 8 * i]);
-            *limb = u64::from_be_bytes(b);
+            *limb = u64::from_be_bytes(*b);
         }
-        let (_, below) = sub_inner(&limbs, &N);
-        below.then_some(Scalar(limbs))
+        let (mut difference, below) = sub_inner(&limbs, &N);
+        difference.zeroize();
+        below.then_some(Scalar(*limbs))
     }
 
     #[must_use]

@@ -96,29 +96,46 @@ impl SecretKey {
     }
 
     /// The signature of a message already hashed to GF(p^5), with the nonce `k`. A `k` used twice
-    /// gives the key away: draw a fresh one each time ([`SecretKey::sign_drawing`]).
+    /// gives the key away: draw a fresh one each time ([`SecretKey::sign_drawing`]). This copy of
+    /// `k` and the stack the signing used are wiped before it returns; the caller's copy is the
+    /// caller's to wipe.
     #[must_use]
-    pub fn sign_with(&self, hashed: Fp5, k: Scalar) -> Signature {
-        let r = Point::GENERATOR.mul(k).encode();
-        let e = challenge(r, hashed);
-        let s = k.sub(e.mul(self.0));
-        let mut bytes = [0u8; 80];
-        bytes[..40].copy_from_slice(&s.to_le_bytes());
-        bytes[40..].copy_from_slice(&e.to_le_bytes());
-        Signature(bytes)
+    pub fn sign_with(&self, hashed: Fp5, mut k: Scalar) -> Signature {
+        let signature = self.sign_with_nonce(hashed, &k);
+        k.zeroize();
+        wipe_stack();
+        signature
     }
 
     /// Signs with a nonce drawn from `draw`, forty bytes at a time until one is below n, the way
-    /// lighter-go draws it.
+    /// lighter-go draws it. The nonce is held in one place, wiped afterwards, and the stack the
+    /// drawing and signing used is overwritten.
     pub fn sign_drawing<E>(
         &self,
         hashed: Fp5,
         draw: impl FnMut(&mut [u8; 40]) -> Result<(), E>,
     ) -> Result<Signature, E> {
-        let mut k = sample_scalar(draw)?;
-        let signature = self.sign_with(hashed, k);
+        let mut k = zeroize::Zeroizing::new(Scalar::ZERO);
+        let signature = sample_into(draw, &mut k).map(|()| self.sign_with_nonce(hashed, &k));
+        // Wiped where it is: `drop(k)` would move it and wipe only the moved copy.
         k.zeroize();
-        Ok(signature)
+        wipe_stack();
+        signature
+    }
+
+    /// s = k - e*sk and e. Never inlined: its frame, and the frames of what it calls, hold copies
+    /// of `k` and of e*sk (from which k = s + e*sk), and they must sit below the caller so that
+    /// [`wipe_stack`] overwrites them.
+    #[inline(never)]
+    fn sign_with_nonce(&self, hashed: Fp5, k: &Scalar) -> Signature {
+        let r = Point::GENERATOR.mul(*k).encode();
+        let e = challenge(r, hashed);
+        let e_sk = zeroize::Zeroizing::new(e.mul(self.0));
+        let s = k.sub(*e_sk);
+        let mut bytes = [0u8; 80];
+        bytes[..40].copy_from_slice(&s.to_le_bytes());
+        bytes[40..].copy_from_slice(&e.to_le_bytes());
+        Signature(bytes)
     }
 
     /// Signs with a nonce from the operating system (or `crypto.getRandomValues` in the browser).
@@ -160,14 +177,39 @@ fn challenge(r: Fp5, hashed: Fp5) -> Scalar {
 
 /// A scalar drawn as Go's `crypto/rand.Int(rand.Reader, n)` draws one: 40 bytes at a time until
 /// one, its top bit cleared, is below n.
-pub fn sample_scalar<E>(mut draw: impl FnMut(&mut [u8; 40]) -> Result<(), E>) -> Result<Scalar, E> {
+pub fn sample_scalar<E>(draw: impl FnMut(&mut [u8; 40]) -> Result<(), E>) -> Result<Scalar, E> {
+    let mut scalar = Scalar::ZERO;
+    sample_into(draw, &mut scalar)?;
+    Ok(scalar)
+}
+
+/// [`sample_scalar`], written into `out` so that the nonce is not copied through a return value.
+/// Never inlined, so that the copies the drawing leaves sit below the caller for [`wipe_stack`].
+#[inline(never)]
+fn sample_into<E>(mut draw: impl FnMut(&mut [u8; 40]) -> Result<(), E>, out: &mut Scalar) -> Result<(), E> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; 40]);
     loop {
-        let mut bytes = zeroize::Zeroizing::new([0u8; 40]);
         draw(&mut bytes)?;
         if let Some(scalar) = Scalar::from_rand_draw(&bytes) {
-            return Ok(scalar);
+            *out = scalar;
+            return Ok(());
         }
     }
+}
+
+/// How much stack below the caller [`wipe_stack`] overwrites. Signing uses about 2 KiB of stack
+/// in a release build and about 9 KiB in a debug build.
+const WIPED_STACK_BYTES: usize = 32 * 1024;
+
+/// Overwrites the stack below the caller with zeros, where the frames of
+/// [`SecretKey::sign_with_nonce`] and [`sample_into`] were, so that the copies of the nonce the
+/// arithmetic left there (limbs, spilled registers, temporaries) do not stay in memory. Called
+/// right after them, from the same frame. Values left in registers are not wiped.
+#[inline(never)]
+fn wipe_stack() {
+    let mut stack = [0u64; WIPED_STACK_BYTES / 8];
+    stack.zeroize();
+    std::hint::black_box(&stack);
 }
 
 /// Forty bytes from the operating system, or `crypto.getRandomValues` in the browser and Workers.
