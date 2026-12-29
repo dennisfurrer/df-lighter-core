@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "df-lighter-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
